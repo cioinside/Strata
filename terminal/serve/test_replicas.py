@@ -127,6 +127,27 @@ class RouteChoice(unittest.TestCase):
         e.inflight = [0, 0]
         self.assertEqual(e.route([1, 2, 3]), 0)
 
+    def test_the_faster_replica_wins_a_small_shared_prefix(self):
+        """The slow card held the 5,120 tokens every task of an agent starts with: the faster cards read the rest
+        faster, so they take the task."""
+        e = ReplicaEngine([FakeEngine(), FakeEngine()], weights=[2, 1])
+        ids = list(range(BLOCK * 80))                       # 5,120 tokens of system prompt on replica 1
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids + [9] * 20000), 0)     # the same tokens, half the time
+
+    def test_a_busy_faster_replica_leaves_the_request_to_the_other_one(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()], weights=[2, 1])
+        e.inflight = [1, 0]
+        self.assertEqual(e.route([9] * 20000), 1)           # the fast one is busy: the free one takes it
+
+    def test_a_hot_conversation_stays_on_its_replica(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()], weights=[2, 1])
+        ids = list(range(BLOCK * 400))                      # 25,600 tokens held on the slow replica 1
+        e.router.note(1, ids)
+        e.inflight = [0, 0]
+        self.assertEqual(e.route(ids + [9] * 100), 1)       # the conversation does not move for the speed
+
     def test_the_new_conversations_spread_over_the_last_hour(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()])
         for _ in range(3):                                         # replica 0 served three requests an hour ago
