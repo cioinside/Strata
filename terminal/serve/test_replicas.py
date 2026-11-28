@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
-                            replica_cfg, shared_arena_plan, sweep_stale_arenas)
+from serve.replicas import (BLOCK, ROUTED_WINDOW_S, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups,
+                            remove_arena, replica_cfg, replica_weights, shared_arena_plan, sweep_stale_arenas)
 from serve.server import ByteTokenizer, Service, StrataEngine, serve
 from serve.test_parallel import FAKE_BATCH
 
@@ -53,6 +53,12 @@ class Config(unittest.TestCase):
         self.assertIsNone(cpu_sets(2, enabled=False))
         self.assertIsNone(cpu_sets(1))
 
+    def test_replica_weights(self):
+        self.assertEqual(replica_weights({"replicas": [{"gpus": [0]}, {"gpus": [1], "weight": 3}]}, 2), [1, 3])
+        self.assertEqual(replica_weights({"replicas": 2}, 2), [1, 1])
+        self.assertEqual(replica_weights({}, 2), [1, 1])
+        self.assertEqual(replica_weights({"replicas": [{"gpus": [0], "weight": "x"}]}, 1), [1])
+
 
 class Routing(unittest.TestCase):
     def test_matched_prefix_per_replica(self):
@@ -86,6 +92,18 @@ class FakeEngine:
         yield 7
 
 
+class ReuseEngine(FakeEngine):
+    """An engine that says what it reused of the prompt (the DONE's "reused" field)."""
+
+    def __init__(self, reused=0, n=4):
+        super().__init__(n)
+        self.reused = reused
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.last = {"generated": 1, "prompt_tokens": len(ids), "reused": self.reused}
+        yield 7
+
+
 class RouteChoice(unittest.TestCase):
     def test_least_loaded_then_affinity(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
@@ -100,6 +118,23 @@ class RouteChoice(unittest.TestCase):
         e.inflight = [0, 0]
         e.inflight[k] = 1                                           # 512 tokens held < 3000 per running request
         self.assertNotEqual(e.route(ids + [5] * 10), k)
+
+    def test_the_heavier_replica_wins_a_tie(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()], weights=[1, 2])
+        e.inflight = [0, 0]
+        self.assertEqual(e.route([1, 2, 3]), 1)                     # the same cost: the faster cards take it
+        e = ReplicaEngine([FakeEngine(), FakeEngine()], weights=[2, 1])
+        e.inflight = [0, 0]
+        self.assertEqual(e.route([1, 2, 3]), 0)
+
+    def test_the_new_conversations_spread_over_the_last_hour(self):
+        e = ReplicaEngine([FakeEngine(), FakeEngine()])
+        for _ in range(3):                                         # replica 0 served three requests an hour ago
+            e.routed[0].append(time.monotonic() - 2 * ROUTED_WINDOW_S)
+        self.assertEqual(e._routed(0), 0)                           # the window forgets them
+        e.routed[0].append(time.monotonic())                        # and one of the last hour
+        e.inflight = [0, 0]
+        self.assertEqual(e.route([1, 2, 3]), 1)                     # replica 1 served less in the last hour
 
     def test_a_long_prefix_outweighs_load(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
@@ -143,6 +178,27 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(e.router.matched(other)[k], 0)             # its older conversations too
         self.assertEqual(e.router.matched(other)[1 - k], len(other))
         self.assertEqual(e.inflight[k], 0)
+
+    def test_a_prefix_the_engine_no_longer_has_is_forgotten(self):
+        """The engine read the prompt again (a refused park, an eviction): the router must not send the next turn
+        back to that replica for a prefix it does not hold."""
+        ids = list(range(BLOCK * 4))
+        e = ReplicaEngine([ReuseEngine(reused=0), ReuseEngine(reused=0)])
+        e.router.note(0, ids)
+        self.assertEqual(e.router.matched(ids)[0], BLOCK * 4)
+        e.inflight[0] += 1                                          # as route() counts it
+        with mock.patch.object(e, "route", return_value=0):
+            list(e.generate(ids, 10, {}, threading.Event()))
+        self.assertEqual(e.router.matched(ids)[0], 0)               # the engine reused nothing
+
+    def test_a_prefix_the_engine_kept_is_kept(self):
+        ids = list(range(BLOCK * 4))
+        e = ReplicaEngine([ReuseEngine(reused=BLOCK * 4), ReuseEngine(reused=0)])
+        e.router.note(0, ids)
+        e.inflight[0] += 1                                          # as route() counts it
+        with mock.patch.object(e, "route", return_value=0):
+            list(e.generate(ids, 10, {}, threading.Event()))
+        self.assertEqual(e.router.matched(ids)[0], BLOCK * 4)       # the engine reused it: the router may trust it
 
     def test_batch_is_the_sum(self):
         self.assertEqual(ReplicaEngine([FakeEngine(4), FakeEngine(4)]).batch, 8)

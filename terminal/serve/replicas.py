@@ -18,6 +18,13 @@ conversation's next turn therefore goes back to its replica, until that replica 
 reading the prompt again is cheaper than waiting.  What each replica holds is tracked as hashes of 64-token blocks of
 the prompts and answers it served (the engine itself checks the real prefix, as it always does).
 
+A replica entry may carry a "weight" (its speed, in the operator's words): the heavier replica wins a tie of cost, so
+the faster cards take the requests that do not care which replica serves them.  The counter that spreads new
+conversations over the replicas counts the requests of the last hour, not of all time: a replica that has been up
+longer has served more and would never catch up.  What a replica holds is what the engine said it reused: when the
+engine read the prompt again (a refused park, an eviction), the router forgets that prefix instead of sending the
+conversation to a replica that no longer has it.
+
 Host RAM.  Every engine keeps its own copy of the experts in RAM (about 47 GiB for Qwen3.8-Flash-Next IQ3_S), so two
 replicas need two copies and four need four.  "replica_shared_arena": true (or STRATA_REPLICA_SHARED_ARENA=1; opt-in)
 backs the experts' arena of all replicas with ONE shared memory object (the engine's --shared-expert-arena, MAP_SHARED):
@@ -46,6 +53,7 @@ BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
 HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
+ROUTED_WINDOW_S = 3600.0            # the "routed" counter: the requests of the last hour
 
 
 class ReplicaConfigError(ValueError):
@@ -267,6 +275,21 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     return c
 
 
+def replica_weights(cfg: dict, n: int) -> list[int]:
+    """Each replica's weight (its speed, in the operator's words): the heavier replica wins a tie of cost.  From the
+    "replicas" entries' "weight"; 1 when it is not given."""
+    spec = cfg.get("replicas")
+    out = []
+    for i in range(n):
+        entry = spec[i] if isinstance(spec, list) and i < len(spec) and isinstance(spec[i], dict) else {}
+        try:
+            w = int(entry.get("weight", 1))
+        except (TypeError, ValueError):
+            w = 1
+        out.append(max(0, w))
+    return out
+
+
 def cpu_sets(n: int, enabled: bool = True):
     """n disjoint sets of CPUs (whole physical cores, SMT siblings together), or None (off, not Linux, or the topology
     cannot be read: the engines then share the cores as they would without replicas)."""
@@ -330,6 +353,20 @@ class Router:
                 else:
                     del self.blocks[h]
 
+    def trim(self, r: int, ids, keep: int) -> None:
+        """Replica r holds only the first `keep` tokens of `ids` (the engine read the rest again): the blocks past that
+        are not its."""
+        n = max(0, keep) // BLOCK
+        with self.lock:
+            for i, h in enumerate(self.chain(ids)):
+                if i < n:
+                    continue
+                m = self.blocks.get(h, 0) & ~(1 << r)
+                if m:
+                    self.blocks[h] = m
+                else:
+                    self.blocks.pop(h, None)
+
 
 class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
@@ -337,20 +374,21 @@ class ReplicaEngine:
     NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
     PROPAGATE = {"silence_s", "gpu_busy"}
 
-    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
+    def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS, weights: list[int] | None = None):
         if len(engines) < 2:
             raise ValueError("ReplicaEngine needs two or more engines")
         d = self.__dict__
         d["engines"] = list(engines)
         d["router"] = Router(len(engines))
         d["load_tokens"] = load_tokens
+        d["weights"] = (list(weights or []) + [1] * len(engines))[:len(engines)]   # the heavier replica wins a tie
         d["inflight"] = [0] * len(engines)
         d["run_locks"] = [threading.Lock() for _ in engines]    # an engine without batch slots: one request at a time
         d["lock"] = threading.Lock()
         d["tl"] = threading.local()
         d["healing"] = {}
         d["heal_at"] = [0.0] * len(engines)
-        d["routed"] = [0] * len(engines)
+        d["routed"] = [collections.deque() for _ in engines]    # when it served its requests (the last hour counts)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
 
     # ---- attribute plumbing
@@ -483,8 +521,8 @@ class ReplicaEngine:
         return out
 
     def replica_view(self) -> list[dict]:
-        """For /metrics: each replica's state, requests running, and requests routed to it so far."""
-        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
+        """For /metrics: each replica's state, requests running, and requests routed to it in the last hour."""
+        return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self._routed(k),
                  "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
 
     # ---- life cycle
@@ -526,6 +564,14 @@ class ReplicaEngine:
             raise err
 
     # ---- routing
+    def _routed(self, k: int) -> int:
+        """The requests replica k served in the last hour (the counter that spreads the new conversations)."""
+        q = self.routed[k]
+        now = time.monotonic()
+        while q and now - q[0] > ROUTED_WINDOW_S:
+            q.popleft()
+        return len(q)
+
     def route(self, ids) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
         got = self.router.matched(ids)
@@ -534,10 +580,12 @@ class ReplicaEngine:
             if not alive:
                 return -1
             cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
-            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
-            k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
+            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0.
+            # a tie that is left goes to the heavier replica (its cards are faster), then to the one that served less
+            # in the last hour: a replica that has been up longer must not keep the new conversations forever.
+            k = min(alive, key=lambda k: (cost[k], self.inflight[k], -self.weights[k], self._routed(k)))
             self.inflight[k] += 1
-            self.routed[k] += 1
+            self.routed[k].append(time.monotonic())
         if len(alive) < len(self.engines):
             self.heal()
         return k
@@ -579,10 +627,12 @@ class ReplicaEngine:
         gen = None
         native_before = None
         nonfinite = False
+        believed = 0
         try:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)
+            believed = self.router.matched(ids)[k]     # what the router thought this replica held of the prompt
             self.router.note(k, ids)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
@@ -619,7 +669,8 @@ class ReplicaEngine:
                 try:
                     # the figures of the DONE this caller's request read, copied while it still owns the replica; with
                     # no new DONE the caller's earlier object stays, so Service does not record an old result as new
-                    if gen is not None and e.last is not native_before:
+                    fresh = gen is not None and e.last is not native_before
+                    if fresh:
                         self.tl.last = dict(e.last)
                 finally:
                     if held:
@@ -630,6 +681,11 @@ class ReplicaEngine:
                         self.router.forget(k)
                     elif produced:
                         self.router.note(k, list(ids) + produced)
+                        # the engine read the prompt again (a refused park, an eviction): it does not hold the prefix
+                        # the router believed, and the next turn must not be sent back to it for it
+                        reused = (e.last or {}).get("reused") if fresh else None
+                        if isinstance(reused, int) and reused + BLOCK < believed:
+                            self.router.trim(k, ids, reused)
 
     def quarantine(self, k: int) -> None:
         """A replica whose pipe could not be drained is out of the routing until it has been started again: its process
