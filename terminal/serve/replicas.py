@@ -12,14 +12,17 @@ Opt-in, in the run config:
 
 or `serve/server.py --replicas 2`.  Nothing changes without it.
 
-Routing.  Each request goes to the replica with the lowest cost, cost = prompt tokens the replica would have to read
-again (it holds the start of a conversation in its cache) + LOAD_TOKENS for every request already running there.  A
-conversation's next turn therefore goes back to its replica, until that replica is so much busier than another that
-reading the prompt again is cheaper than waiting.  What each replica holds is tracked as hashes of 64-token blocks of
-the prompts and answers it served (the engine itself checks the real prefix, as it always does).
+Routing.  Each request goes to the replica with the lowest cost: the prompt tokens the replica would have to read again
+(it holds the start of a conversation in its cache), at its own speed - a heavier replica reads and decodes faster, so
+the same tokens cost it less - queued behind the requests already running there, plus LOAD_TOKENS for every request
+already running there.  A conversation's next turn therefore goes back to its replica, until that replica is so much
+busier than another that reading the prompt again is cheaper than waiting.  What each replica holds is tracked as
+hashes of 64-token blocks of the prompts and answers it served (the engine itself checks the real prefix, as it always
+does).
 
-A replica entry may carry a "weight" (its speed, in the operator's words): the heavier replica wins a tie of cost, so
-the faster cards take the requests that do not care which replica serves them.  The counter that spreads new
+A replica entry may carry a "weight" (its speed, in the operator's words): the heavier replica takes the requests that
+do not care which replica serves them - not only the ties of cost, but also the requests where the other replica holds
+only a little of the prompt (every task of an agent starts with the same system prompt).  The counter that spreads new
 conversations over the replicas counts the requests of the last hour, not of all time: a replica that has been up
 longer has served more and would never catch up.  What a replica holds is what the engine said it reused: when the
 engine read the prompt again (a refused park, an eviction), the router forgets that prefix instead of sending the
@@ -579,7 +582,11 @@ class ReplicaEngine:
             alive = [k for k, e in enumerate(self.engines) if e.alive()]
             if not alive:
                 return -1
-            cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
+            # the cost of the read, in the units of the slowest cards: what the replica would have to read again,
+            # at its own speed (a heavier replica reads and decodes faster, so the same tokens are worth less
+            # there), queued behind the requests already running on it; plus LOAD_TOKENS for every one of them.
+            cost = {k: ((len(ids) - got[k]) / max(1, self.weights[k])) * (1 + self.inflight[k])
+                    + self.load_tokens * self.inflight[k] for k in alive}
             # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0.
             # a tie that is left goes to the heavier replica (its cards are faster), then to the one that served less
             # in the last hour: a replica that has been up longer must not keep the new conversations forever.
