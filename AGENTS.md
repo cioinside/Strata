@@ -97,3 +97,10 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+## SYN921 operational guard rules (added 2026-11-26) | DevOps f68561a5 | v1.0 | Purpose guard-protection-rules force-env board-review-pending
+
+1. Use `/usr/local/lib/syn921/bin/syn-strata-launch.sh` for `strata launch`; it snapshots first, pins install dir outside prod, runs from safe cwd, refuses destructive invocations under the prod tree. Tokens: `GUARD-PASS snapshot=<dir>` / `GUARD-BLOCKED reason=<why>`; exit codes 78 refusal/config, 65 snapshot failure.
+2. Do not run raw `launch` with CWD under `/mnt/nvme/app/Strata`. That re-enables legacy adoption migrating top-level configs+engine into `terminal/` (incident SYN-920). Evidence chain in controller logs `syn921-evidence-planAB-*.log`.
+3. Interactive SSH sessions are protected by profile pin exporting `STRATA_INSTALL_DIR=/mnt/nvme/app/strata-cli/install`, bypassing repo-root flat-layout discovery/adoption. Do not unset this in agent shells. Service unit intentionally untouched.
+4. Escape hatch `SYN921_FORCE=1`: only for explicitly approved maintenance windows, ephemeral per-invocation use, never persisted globally; record audit trail and close promptly. Snapshot cadence via systemd timer + tunables at `/etc/default/syn921`; baseline manifest `/root/syn921-prod-state-20261126-102458.txt.manifest`.
